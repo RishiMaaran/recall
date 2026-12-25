@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""recall — offline memory over every agent session on this machine.
+
+Indexes ~/.omp/agent/sessions/**/*.jsonl (user prompts, assistant answers,
+tool calls, command output) plus ~/.bash_history into a local SQLite FTS5
+database, incrementally and with no network access or third-party packages.
+
+    recall nginx timeout             search everything
+    recall --sessions postgres       one line per matching session
+    recall --context auth refactor   compact handoff packet for a new agent
+    recall -c                        resume card for the last session
+    recall --show 7c1e02             replay a session's timeline
+    recall --recent 5                what was I doing lately
+    recall --brief ~/api             project story from all sessions
+    recall --stats                   index overview
+
+Data lives in $XDG_DATA_HOME/recall/index.db (override with RECALL_DB).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+SESS_DIR = HOME / ".omp" / "agent" / "sessions"
+HIST = HOME / ".bash_history"
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
+DB_PATH = Path(os.environ.get("RECALL_DB") or DATA_HOME / "recall" / "index.db")
+
+MAX_USER = 20000
+MAX_ASSIST = 12000
+MAX_TOOL = 4000
+MAX_RESULT = 2500
+SNIPPET_TOKENS = 18
+RECENCY_DAYS = 150.0
+RECENCY_WEIGHT = 0.22
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions(
+  id TEXT PRIMARY KEY, title TEXT DEFAULT '', cwd TEXT DEFAULT '',
+  start TEXT, end TEXT, models TEXT DEFAULT '', prompts INTEGER DEFAULT 0,
+  events INTEGER DEFAULT 0, file TEXT, mtime_ns INTEGER DEFAULT 0,
+  size INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS events(
+  event_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+  ts TEXT, role TEXT, tool TEXT, text TEXT
+);
+CREATE INDEX IF NOT EXISTS events_session ON events(session_id);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+  text, content='events', content_rowid='event_id',
+  tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+  INSERT INTO events_fts(rowid, text) VALUES (new.event_id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+  INSERT INTO events_fts(events_fts, rowid, text) VALUES('delete', old.event_id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
+  INSERT INTO events_fts(events_fts, rowid, text) VALUES('delete', old.event_id, old.text);
+  INSERT INTO events_fts(rowid, text) VALUES (new.event_id, new.text);
+END;
+"""
+
+# ---------------------------------------------------------------- formatting
+
+def _tty() -> bool:
+    return (sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+            and os.environ.get("TERM") != "dumb")
+
+
+class C:
+    dim = "\033[2m" if _tty() else ""
+    bold = "\033[1m" if _tty() else ""
+    cyan = "\033[36m" if _tty() else ""
+    green = "\033[32m" if _tty() else ""
+    yellow = "\033[33m" if _tty() else ""
+    red = "\033[31m" if _tty() else ""
+    reset = "\033[0m" if _tty() else ""
+
+
+def clip(s: str, n: int) -> str:
+    s = (s or "").strip()
+    if len(s) <= n:
+        return s
+    return s[: n - 1].rstrip() + "…"
+
+
+def one_line(s: str, n: int = 240) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()[:n]
+
+
+def parse_ts(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def fmt_ts(ts: str | None, short: bool = False) -> str:
+    e = parse_ts(ts)
+    if e is None:
+        return "     ?          "
+    d = dt.datetime.fromtimestamp(e)
+    return d.strftime("%m-%d %H:%M") if short else d.strftime("%Y-%m-%d %H:%M")
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GiB"
+
+
+# ---------------------------------------------------------------- ingestion
+
+def sid_of(path: Path) -> str:
+    stem = path.stem
+    head, sep, rest = stem.partition("_")
+    return rest if sep and rest else stem
+
+
+def _texts(parts) -> list[str]:
+    out = []
+    for p in parts or []:
+        if isinstance(p, dict) and p.get("type") == "text":
+            t = p.get("text")
+            if isinstance(t, str) and t.strip():
+                out.append(t)
+    return out
+
+
+def tool_summary(name: str, args) -> str:
+    if not isinstance(args, dict):
+        return clip(json.dumps(args, ensure_ascii=False), MAX_TOOL)
+    intent = args.get("i") or ""
+    bits = [intent] if isinstance(intent, str) and intent else []
+    for key in ("command", "path", "file_path", "pattern", "query", "url", "name", "task", "description"):
+        v = args.get(key)
+        if isinstance(v, str) and v.strip():
+            bits.append(v if key == "command" else f"{key}: {v}")
+    if not bits:
+        bits.append(json.dumps(args, ensure_ascii=False))
+    return clip("\n".join(bits), MAX_TOOL)
+
+
+def parse_session(path: Path):
+    sid = sid_of(path)
+    meta = {
+        "id": sid, "file": str(path), "cwd": "", "start": None, "end": None,
+        "title": "", "models": [], "prompts": 0,
+    }
+    events: list[tuple[str, str | None, str, str | None, str]] = []
+
+    def add(ts, role, tool, text, limit=MAX_TOOL):
+        text = (text or "").strip()
+        if text:
+            events.append((sid, ts or meta["start"], role, tool, text[:limit]))
+
+    with open(path, "rb") as fh:
+        for raw in fh:
+            try:
+                r = json.loads(raw)
+            except Exception:
+                continue
+            t = r.get("type")
+            ts = r.get("timestamp")
+            if ts:
+                if meta["start"] is None or ts < meta["start"]:
+                    meta["start"] = ts
+                if meta["end"] is None or ts > meta["end"]:
+                    meta["end"] = ts
+            if t == "session":
+                meta["cwd"] = r.get("cwd") or meta["cwd"]
+            elif t in ("title", "title_change"):
+                title = r.get("title") or (r.get("data") or {}).get("title")
+                if title:
+                    meta["title"] = title
+            elif t == "model_change":
+                m = r.get("model")
+                if m and m not in meta["models"]:
+                    meta["models"].append(m)
+            elif t == "message":
+                msg = r.get("message") or {}
+                role = msg.get("role")
+                content = msg.get("content") or []
+                if role == "user":
+                    text = "\n".join(_texts(content))
+                    if text.strip():
+                        meta["prompts"] += 1
+                        add(ts, "user", None, text, MAX_USER)
+                elif role == "assistant":
+                    add(ts, "assistant", None, "\n".join(_texts(content)), MAX_ASSIST)
+                    for p in content:
+                        if isinstance(p, dict) and p.get("type") == "toolCall":
+                            name = p.get("name") or "tool"
+                            add(ts, "tool", name, tool_summary(name, p.get("arguments")))
+                elif role == "toolResult":
+                    name = msg.get("toolName") or "tool"
+                    add(ts, "result", name, "\n".join(_texts(content)), MAX_RESULT)
+            elif t == "custom_message":
+                kind = r.get("customType") or ""
+                content = r.get("content")
+                if isinstance(content, str) and kind not in ("image-attachment",):
+                    add(ts, "note", kind or None, content, MAX_USER)
+
+    meta["events"] = len(events)
+    if meta["start"]:
+        add(meta["start"], "session", None,
+            "\n".join(x for x in (meta["title"], meta["cwd"], " ".join(meta["models"])) if x))
+    return meta, events
+
+
+def parse_history():
+    events = []
+    ts = None
+    if not HIST.exists():
+        return events
+    for line in HIST.read_text(errors="replace").splitlines():
+        m = re.fullmatch(r"#(\d{9,})", line.strip())
+        if m:
+            ts = dt.datetime.fromtimestamp(int(m.group(1))).isoformat(timespec="seconds")
+            continue
+        if line.strip():
+            events.append(("shell-history", ts, "shell", None, line[:2000]))
+    return events
+
+
+def connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
+    c.executescript(SCHEMA)
+    return c
+
+
+def sync(c: sqlite3.Connection, force: bool = False) -> int:
+    changed = 0
+    files = sorted(
+        f for f in (SESS_DIR.rglob("*.jsonl") if SESS_DIR.exists() else [])
+        if f.parent.parent == SESS_DIR
+    )
+    seen = set()
+    for path in files:
+        sid = sid_of(path)
+        seen.add(sid)
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        row = c.execute("SELECT mtime_ns, size FROM sessions WHERE id=?", (sid,)).fetchone()
+        if row and not force and row["mtime_ns"] == st.st_mtime_ns and row["size"] == st.st_size:
+            continue
+        try:
+            meta, events = parse_session(path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"recall: skip {path.name}: {exc}", file=sys.stderr)
+            continue
+        c.execute("DELETE FROM events WHERE session_id=?", (sid,))
+        c.execute("DELETE FROM sessions WHERE id=?", (sid,))
+        c.execute(
+            "INSERT INTO sessions(id,title,cwd,start,end,models,prompts,events,file,mtime_ns,size)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, meta["title"], meta["cwd"], meta["start"], meta["end"],
+             " ".join(meta["models"]), meta["prompts"], meta["events"],
+             meta["file"], st.st_mtime_ns, st.st_size),
+        )
+        c.executemany(
+            "INSERT INTO events(session_id,ts,role,tool,text) VALUES(?,?,?,?,?)", events
+        )
+        changed += 1
+
+    for row in c.execute("SELECT id, file FROM sessions").fetchall():
+        if row["file"] and str(SESS_DIR) in row["file"] and row["id"] not in seen:
+            c.execute("DELETE FROM events WHERE session_id=?", (row["id"],))
+            c.execute("DELETE FROM sessions WHERE id=?", (row["id"],))
+            changed += 1
+
+    if HIST.exists():
+        st = HIST.stat()
+        row = c.execute("SELECT mtime_ns, size FROM sessions WHERE id='shell-history'").fetchone()
+        if force or not row or row["mtime_ns"] != st.st_mtime_ns or row["size"] != st.st_size:
+            events = parse_history()
+            c.execute("DELETE FROM events WHERE session_id='shell-history'")
+            c.execute("DELETE FROM sessions WHERE id='shell-history'")
+            c.execute(
+                "INSERT INTO sessions(id,title,cwd,start,end,models,prompts,events,file,mtime_ns,size)"
+                " VALUES('shell-history','Shell history',?,?,?,'',?,?,?,?,?)",
+                (str(HOME), events[0][1] if events else None, events[-1][1] if events else None,
+                 0, len(events), str(HIST), st.st_mtime_ns, st.st_size),
+            )
+            c.executemany(
+                "INSERT INTO events(session_id,ts,role,tool,text) VALUES(?,?,?,?,?)", events
+            )
+            changed += 1
+
+    if changed:
+        c.commit()
+    return changed
+
+
+# ---------------------------------------------------------------- querying
+
+def current_session() -> str | None:
+    """Session id of the agent whose shell invoked us, if any."""
+    for var in ("OMP_BASH_SESSION", "PI_SESSION_ID"):
+        raw = os.environ.get(var)
+        if raw:
+            sid = raw.split("@", 1)[0].strip()
+            if sid:
+                return sid
+    return None
+
+
+STOPWORDS = {
+    "a", "an", "the", "how", "did", "do", "does", "i", "me", "my", "we", "our",
+    "you", "your", "what", "when", "where", "which", "who", "why", "to", "of",
+    "in", "on", "for", "with", "and", "or", "is", "are", "was", "were", "be",
+    "been", "it", "this", "that", "at", "by", "from", "as", "about", "can",
+    "could", "should", "would", "there", "then", "than", "so", "if", "but",
+}
+
+
+def content_terms(terms: list[str]) -> list[str]:
+    kept = [t for t in terms if " " in t or t.lower() not in STOPWORDS]
+    return kept or terms
+
+
+def fts_match(terms: list[str], any_mode: bool = False) -> str:
+    parts = []
+    for term in terms:
+        term = term.strip()
+        if not term:
+            continue
+        quoted = '"' + term.replace('"', '""') + '"'
+        if " " not in term and len(term) >= 3 and term[-1:].isalnum():
+            quoted += "*"
+        parts.append(quoted)
+    return (" OR " if any_mode else " ").join(parts)
+
+
+def parse_since(spec: str) -> str | None:
+    if not spec:
+        return None
+    m = re.fullmatch(r"(\d+)([hdwmy])", spec.strip().lower())
+    if m:
+        n = int(m.group(1))
+        secs = {"h": 3600, "d": 86400, "w": 604800, "m": 2592000, "y": 31536000}[m.group(2)]
+        return (dt.datetime.now() - dt.timedelta(seconds=n * secs)).isoformat(timespec="seconds")
+    try:
+        return dt.datetime.fromisoformat(spec).isoformat(timespec="seconds")
+    except ValueError:
+        return spec
+
+
+def project_like(project: str) -> tuple[str, str] | None:
+    if not project:
+        return None
+    p = Path(project).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    p = str(p.resolve()).rstrip("/") or "/"
+    return (p, p + "/%")
+
+
+def search(c, terms, limit=12, role=None, tool=None, project=None, since=None,
+           any_mode=False, max_hits=400, exclude_session=None):
+    terms = content_terms(terms)
+    match = fts_match(terms, any_mode)
+    if not match:
+        return []
+    sql = [
+        "SELECT e.event_id, e.session_id, e.ts, e.role, e.tool, e.text,",
+        "       s.title, s.cwd, s.file,",
+        "       snippet(events_fts, 0, '<<', '>>', ' … ', ?) AS snap,",
+        "       bm25(events_fts) AS bm",
+        "FROM events_fts JOIN events e ON e.event_id = events_fts.rowid",
+        "JOIN sessions s ON s.id = e.session_id",
+        "WHERE events_fts MATCH ?",
+    ]
+    params: list = [SNIPPET_TOKENS, match]
+    if role:
+        sql.append("AND e.role = ?")
+        params.append(role)
+    if tool:
+        sql.append("AND e.tool = ?")
+        params.append(tool)
+    if project:
+        pl = project_like(project)
+        sql.append("AND (s.cwd = ? OR s.cwd LIKE ? OR EXISTS("
+                   "SELECT 1 FROM events ev WHERE ev.session_id = s.id AND ev.text LIKE ?))")
+        params.extend((*pl, "%" + pl[0] + "%"))
+    since_iso = parse_since(since)
+    if since_iso:
+        sql.append("AND e.ts >= ?")
+        params.append(since_iso)
+    if exclude_session:
+        sql.append("AND e.session_id != ?")
+        params.append(exclude_session)
+    sql.append("AND NOT (e.role = 'shell' AND e.text LIKE 'recall %')")
+    sql.append("ORDER BY bm LIMIT ?")
+    params.append(max_hits)
+    rows = [dict(r) for r in c.execute("\n".join(sql), params)]
+
+    if not rows and not any_mode and len(terms) > 1:
+        or_params = list(params)
+        or_params[1] = fts_match(terms, any_mode=True)
+        rows = [dict(r) for r in c.execute("\n".join(sql), or_params)]
+
+    now = time.time()
+    weights = {"user": 1.15, "assistant": 1.0, "tool": 0.92, "result": 0.72,
+               "note": 0.85, "shell": 1.05, "session": 0.5}
+    indexed = list(enumerate(rows))
+    for i, r in indexed:
+        age_days = max(0.0, (now - (parse_ts(r["ts"]) or now)) / 86400.0)
+        r["_score"] = (1.0 / (1.0 + i) + RECENCY_WEIGHT * math.exp(-age_days / RECENCY_DAYS)) \
+            * weights.get(r["role"], 1.0)
+    indexed.sort(key=lambda pair: pair[1]["_score"], reverse=True)
+    picked = [r for _, r in indexed[:limit]]
+    for r in picked:
+        r["snap"] = r["snap"].replace("<<", C.yellow + C.bold).replace(">>", C.reset)
+    return picked
+
+
+# ---------------------------------------------------------------- rendering
+
+def role_label(r) -> str:
+    if r["role"] == "tool":
+        return f"{C.cyan}tool·{r['tool']}{C.reset}"
+    if r["role"] == "result":
+        return f"{C.dim}result·{r['tool']}{C.reset}"
+    if r["role"] == "shell":
+        return f"{C.green}shell{C.reset}"
+    if r["role"] == "session":
+        return f"{C.dim}session{C.reset}"
+    return r["role"]
+
+
+def print_hits(rows, limit, as_json=False):
+    if as_json:
+        print(json.dumps([{
+            "session": r["session_id"], "title": r["title"], "cwd": r["cwd"],
+            "ts": r["ts"], "role": r["role"], "tool": r["tool"],
+            "text": re.sub(r"<<|>>", "", r["snap"]), "score": round(r["_score"], 6),
+        } for r in rows], indent=2))
+        return
+    for n, r in enumerate(rows[:limit], 1):
+        head = f"{C.dim}{fmt_ts(r['ts'])}{C.reset}  {role_label(r)}"
+        where = one_line(r["cwd"], 48) or "?"
+        title = one_line(r["title"], 60) or C.dim + "untitled" + C.reset
+        print(f"{C.dim}{n:>2}{C.reset} {head}  {C.dim}{where}{C.reset}")
+        print(f"    {C.bold}{title}{C.reset}")
+        print(f"    {r['snap'].strip()}")
+        print(f"    {C.dim}↳ {r['session_id'][:12]}{C.reset}")
+
+
+def group_sessions(rows):
+    order, agg = [], {}
+    for r in rows:
+        sid = r["session_id"]
+        if sid not in agg:
+            agg[sid] = {"row": r, "hits": 0, "score": 0.0}
+            order.append(sid)
+        a = agg[sid]
+        a["hits"] += 1
+        a["score"] = max(a["score"], r["_score"])
+    return sorted((agg[s] for s in order), key=lambda a: a["score"], reverse=True)
+
+
+def print_grouped(rows, as_json=False, limit=None):
+    groups = group_sessions(rows)
+    if limit:
+        groups = groups[:limit]
+    if as_json:
+        print(json.dumps([{
+            "session": a["row"]["session_id"], "title": a["row"]["title"],
+            "cwd": a["row"]["cwd"], "ts": a["row"]["ts"], "hits": a["hits"],
+        } for a in groups], indent=2))
+        return
+    for a in groups:
+        r = a["row"]
+        print(f"{C.dim}{fmt_ts(r['ts'])}{C.reset}  {C.bold}{one_line(r['title'], 70) or 'untitled'}{C.reset}")
+        print(f"    {C.dim}{one_line(r['cwd'], 70)}  ·  {a['hits']} hit{'s' if a['hits'] != 1 else ''}  ·  ↳ {r['session_id'][:12]}{C.reset}")
+        print(f"    {r['snap'].strip()}")
+        print()
+
+
+def cmd_recent(c, n=10, as_json=False):
+    rows = c.execute(
+        "SELECT id, title, cwd, start, end, prompts FROM sessions"
+        " WHERE id != 'shell-history' ORDER BY COALESCE(end, start) DESC LIMIT ?", (n,)
+    ).fetchall()
+    out = []
+    for r in rows:
+        first = c.execute(
+            "SELECT text FROM events WHERE session_id=? AND role='user' ORDER BY event_id LIMIT 1",
+            (r["id"],),
+        ).fetchone()
+        out.append({"session": r["id"], "title": r["title"], "cwd": r["cwd"],
+                    "end": r["end"], "prompt": one_line(first["text"], 200) if first else ""})
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return
+    for o in out:
+        print(f"{C.dim}{fmt_ts(o['end'])}{C.reset}  {C.bold}{one_line(o['title'], 62) or 'untitled'}{C.reset}")
+        print(f"    {C.dim}{one_line(o['cwd'], 60)}{C.reset}")
+        if o["prompt"]:
+            print(f"    {o['prompt']}")
+        print(f"    {C.dim}↳ {o['session'][:12]}{C.reset}")
+
+
+def cmd_show(c, sid_prefix, full=False):
+    row = c.execute(
+        "SELECT * FROM sessions WHERE id = ? OR id LIKE ? ORDER BY COALESCE(end,start) DESC LIMIT 1",
+        (sid_prefix, sid_prefix + "%"),
+    ).fetchone()
+    if not row:
+        print(f"recall: no session matching {sid_prefix!r}", file=sys.stderr)
+        return 1
+    print(f"{C.bold}{row['title'] or 'untitled'}{C.reset}")
+    print(f"{C.dim}{row['cwd']}  ·  {fmt_ts(row['start'])} → {fmt_ts(row['end'])}"
+          f"  ·  {row['prompts']} prompts  ·  {row['id']}{C.reset}")
+    print(f"{C.dim}{row['file']}{C.reset}\n")
+    events = c.execute(
+        "SELECT ts, role, tool, text FROM events WHERE session_id=? ORDER BY event_id", (row["id"],)
+    ).fetchall()
+    for e in events:
+        if e["role"] == "session":
+            continue
+        if e["role"] == "user":
+            print(f"\n{C.green}▌{C.reset} {clip(e['text'], 1500)}")
+        elif e["role"] == "assistant":
+            print(f"  {C.dim}assistant:{C.reset} {clip(e['text'], 700)}")
+        elif e["role"] == "tool":
+            print(f"  {C.cyan}· {e['tool']}{C.reset} {one_line(e['text'], 180)}")
+        elif e["role"] == "result" and full:
+            print(f"    {C.dim}{one_line(e['text'], 300)}{C.reset}")
+        elif e["role"] in ("note", "shell"):
+            print(f"  {C.dim}{e['role']}:{C.reset} {one_line(e['text'], 240)}")
+    return 0
+
+
+def cmd_context(c, terms, budget=8000, project=None, since=None, exclude_session=None):
+    rows = search(c, terms, limit=300, project=project, since=since, max_hits=500,
+                  exclude_session=exclude_session)
+    if not rows:
+        print("recall: nothing found", file=sys.stderr)
+        return 1
+    groups = group_sessions(rows)[:6]
+    lines = [f"# Recall — {' '.join(terms)}", f"_{dt.date.today().isoformat()} · offline memory packet_", ""]
+    used = sum(len(x) for x in lines)
+    for a in groups:
+        r = a["row"]
+        sid = r["session_id"]
+        first = c.execute(
+            "SELECT text FROM events WHERE session_id=? AND role='user' ORDER BY event_id LIMIT 1",
+            (sid,), ).fetchone()
+        heading = one_line(r["title"], 80) or (one_line(first["text"], 60) if first else "untitled")
+        block = [f"## {fmt_ts(r['ts'], short=True)} · {heading}"]
+        block.append(f"`{r['cwd']}` · session `{sid[:12]}`")
+        seen = set()
+
+        def emit(label, text, limit):
+            norm = re.sub(r"\s+", " ", re.sub(r"<<|>>", "", text)).strip()[:120]
+            if not norm or norm in seen:
+                return
+            seen.add(norm)
+            block.append(f"**{label}:** {clip(re.sub(r'<</?>>', '', text), limit)}")
+
+        if first:
+            emit("User", first["text"], 900)
+        for h in [x for x in rows if x["session_id"] == sid][:3]:
+            if h["role"] in ("result", "session"):
+                continue
+            label = "Tool" if h["role"] == "tool" else (
+                "Assistant" if h["role"] == "assistant" else h["role"].title())
+            emit(label, h["snap"], 500)
+        last = c.execute(
+            "SELECT text FROM events WHERE session_id=? AND role='assistant'"
+            " AND length(trim(text)) > 0 ORDER BY event_id DESC LIMIT 1",
+            (sid,), ).fetchone()
+        if last:
+            emit("Assistant", last["text"], 700)
+        block.append("")
+        text = "\n".join(block)
+        if used + len(text) > budget:
+            text = text[: max(0, budget - used)]
+            lines.append(text)
+            break
+        lines.append(text)
+        used += len(text)
+    print("\n".join(lines).rstrip())
+    return 0
+
+
+def cmd_resume(c, exclude_session=None):
+    """Compact card for the previous session: pick up where you left off."""
+    row = c.execute(
+        "SELECT * FROM sessions WHERE id != 'shell-history'"
+        " AND (? IS NULL OR id != ?) ORDER BY COALESCE(end, start) DESC LIMIT 1",
+        (exclude_session, exclude_session),
+    ).fetchone()
+    if not row:
+        print("recall: no previous session", file=sys.stderr)
+        return 1
+    print(f"{C.bold}{row['title'] or 'untitled'}{C.reset}")
+    print(f"{C.dim}{row['cwd']}  ·  {fmt_ts(row['end'])}  ·  ↳ {row['id'][:12]}{C.reset}\n")
+    first = c.execute(
+        "SELECT text FROM events WHERE session_id=? AND role='user' ORDER BY event_id LIMIT 1",
+        (row["id"],), ).fetchone()
+    if first:
+        print(f"{C.green}▌{C.reset} {clip(first['text'], 1200)}\n")
+    tools = c.execute(
+        "SELECT tool, text FROM events WHERE session_id=? AND role='tool'"
+        " ORDER BY event_id DESC LIMIT 6", (row["id"],),
+    ).fetchall()
+    if tools:
+        print(f"{C.bold}last actions{C.reset}")
+        for t in reversed(tools):
+            print(f"  {C.cyan}· {t['tool']}{C.reset} {one_line(t['text'], 160)}")
+        print()
+    last = c.execute(
+        "SELECT text FROM events WHERE session_id=? AND role='assistant'"
+        " AND length(trim(text)) > 0 ORDER BY event_id DESC LIMIT 1", (row["id"],),
+    ).fetchone()
+    if last:
+        print(f"{C.bold}last answer{C.reset}\n{clip(last['text'], 1600)}")
+    return 0
+
+
+def cmd_brief(c, project, budget=6000, exclude_session=None):
+    pl = project_like(project or ".")
+    sql = ("SELECT * FROM sessions WHERE id != 'shell-history' AND (cwd = ? OR cwd LIKE ?"
+           " OR EXISTS(SELECT 1 FROM events ev WHERE ev.session_id = sessions.id"
+           " AND ev.text LIKE ?)) AND (? IS NULL OR id != ?) ORDER BY COALESCE(start, end)")
+    rows = c.execute(sql, (*pl, "%" + pl[0] + "%", exclude_session, exclude_session)).fetchall()
+    if not rows:
+        print(f"recall: no sessions under {pl[0]}", file=sys.stderr)
+        return 1
+    print(f"# Project brief — {pl[0]}")
+    print(f"_{len(rows)} sessions · generated {dt.date.today().isoformat()}_\n")
+    used = 0
+    for r in rows:
+        block = [f"## {fmt_ts(r['start'])} · {r['title'] or 'untitled'}  `{r['id'][:12]}`"]
+        first = c.execute(
+            "SELECT text FROM events WHERE session_id=? AND role='user' ORDER BY event_id LIMIT 1",
+            (r["id"],), ).fetchone()
+        if first:
+            block.append(f"**Asked:** {clip(first['text'], 400)}")
+        last = c.execute(
+            "SELECT text FROM events WHERE session_id=? AND role='assistant'"
+            " AND length(trim(text)) > 0 ORDER BY event_id DESC LIMIT 1",
+            (r["id"],), ).fetchone()
+        if last:
+            block.append(f"**Ended:** {clip(last['text'], 400)}")
+        tools = c.execute(
+            "SELECT DISTINCT tool FROM events WHERE session_id=? AND role='tool' LIMIT 6",
+            (r["id"],), ).fetchall()
+        if tools:
+            block.append(f"**Tools:** {', '.join(t['tool'] for t in tools)}")
+        text = "\n".join(block) + "\n"
+        if used + len(text) > budget:
+            break
+        print(text)
+        used += len(text)
+    return 0
+
+
+def cmd_stats(c, as_json=False):
+    s = c.execute("SELECT COUNT(*) n, MIN(start) lo, MAX(end) hi FROM sessions WHERE id != 'shell-history'").fetchone()
+    e = c.execute("SELECT COUNT(*) n FROM events").fetchone()["n"]
+    db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
+    projects = c.execute(
+        "SELECT cwd, COUNT(*) n FROM sessions WHERE cwd != '' AND id != 'shell-history'"
+        " GROUP BY cwd ORDER BY n DESC LIMIT 8"
+    ).fetchall()
+    tools = c.execute(
+        "SELECT tool, COUNT(*) n FROM events WHERE tool IS NOT NULL GROUP BY tool ORDER BY n DESC LIMIT 8"
+    ).fetchall()
+    if as_json:
+        print(json.dumps({
+            "db": str(DB_PATH), "db_bytes": db_size, "sessions": s["n"], "events": e,
+            "range": [s["lo"], s["hi"]],
+            "projects": [dict(r) for r in projects],
+            "tools": [dict(r) for r in tools],
+        }, indent=2))
+        return
+    print(f"{C.bold}recall{C.reset} {C.dim}· {DB_PATH} · {human_size(db_size)}{C.reset}")
+    print(f"  sessions  {s['n']}")
+    print(f"  events    {e}")
+    print(f"  range     {fmt_ts(s['lo'])} → {fmt_ts(s['hi'])}")
+    print(f"\n{C.bold}top projects{C.reset}")
+    for r in projects:
+        print(f"  {r['n']:>4}  {r['cwd']}")
+    print(f"\n{C.bold}top tools{C.reset}")
+    for r in tools:
+        print(f"  {r['n']:>4}  {r['tool']}")
+
+
+# ---------------------------------------------------------------- cli
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="recall",
+        description="Offline full-text memory over agent sessions and shell history.",
+        epilog="Examples: recall nginx timeout · recall -c · recall -c auth refactor · "
+               "recall --recent 5 · recall --brief ~/api · recall --show 7c1e02",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("query", nargs="*", help="search terms")
+    p.add_argument("-n", "--limit", type=int, default=10, help="max results (default 10)")
+    p.add_argument("--sessions", action="store_true", help="group results by session")
+    p.add_argument("-c", "--context", action="store_true",
+                   help="handoff packet for the terms; with no terms, a resume card")
+    p.add_argument("--budget", type=int, default=8000, help="context/brief budget in chars")
+    p.add_argument("--show", metavar="ID", help="replay a session timeline by id prefix")
+    p.add_argument("--full", action="store_true", help="with --show: include tool output")
+    p.add_argument("--recent", nargs="?", type=int, const=10, metavar="N", help="latest sessions")
+    p.add_argument("--brief", nargs="?", const=".", metavar="PATH", help="project story")
+    p.add_argument("--stats", action="store_true", help="index overview")
+    p.add_argument("--reindex", action="store_true", help="force full rebuild")
+    p.add_argument("--no-sync", action="store_true", help="skip incremental update")
+    p.add_argument("--since", metavar="WHEN", help="only newer (7d, 12h, 2026-11-01)")
+    p.add_argument("-p", "--project", metavar="PATH", help="restrict to a project directory")
+    p.add_argument("--role", choices=["user", "assistant", "tool", "result", "shell", "note"],
+                   help="restrict to an event role")
+    p.add_argument("--tool", help="restrict to a tool name (bash, edit, ...)")
+    p.add_argument("--any", action="store_true", help="match any term instead of all")
+    p.add_argument("--self", action="store_true",
+                   help="include the calling agent session (excluded by default)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--db", metavar="PATH", help="override database path")
+    args = p.parse_args(argv)
+
+    global DB_PATH
+    if args.db:
+        DB_PATH = Path(os.path.expanduser(args.db))
+
+    if args.show:
+        c = connect()
+        if not args.no_sync:
+            sync(c)
+        return cmd_show(c, args.show, args.full)
+
+    c = connect()
+    if not args.no_sync:
+        before = DB_PATH.stat().st_size if DB_PATH.exists() else 0
+        changed = sync(c, force=args.reindex)
+        if changed and not sys.stdout.isatty():
+            pass
+        del before
+
+    if args.stats:
+        cmd_stats(c, args.json)
+        return 0
+    if args.recent is not None:
+        cmd_recent(c, args.recent, args.json)
+        return 0
+    if args.brief is not None:
+        return cmd_brief(c, args.brief, args.budget, None if args.self else current_session())
+
+    terms = args.query
+    exclude = None if args.self else current_session()
+    if not terms:
+        if args.context:
+            return cmd_resume(c, exclude)
+        cmd_recent(c, 10, args.json)
+        return 0
+
+    if args.context:
+        return cmd_context(c, terms, args.budget, args.project, args.since, exclude)
+
+    fetch = max(60, args.limit * 20) if args.sessions else args.limit
+    rows = search(c, terms, limit=fetch, role=args.role, tool=args.tool,
+                  project=args.project, since=args.since, any_mode=args.any,
+                  max_hits=max(400, args.limit * 25), exclude_session=exclude)
+    if not rows:
+        if not args.json:
+            print(f"{C.dim}no matches for {' '.join(terms)}{C.reset}", file=sys.stderr)
+        else:
+            print("[]")
+        return 1
+    if args.sessions:
+        print_grouped(rows, args.json, args.limit)
+    else:
+        print_hits(rows, args.limit, args.json)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
